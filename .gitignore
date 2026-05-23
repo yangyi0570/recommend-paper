@@ -1,2 +1,10 @@
 set_uv_env.sh
 **/__pycache__
+data
+.pytest_cache
+.venv/
+*.pyc
+*.egg-info/
+.pytest_cache/
+dist/
+build/

@@ -229,6 +229,12 @@ ARXIV_TOOLS = [
     download_arxiv_source,
 ]
 
+# Rebuild Pydantic models to ensure Literal types are properly registered
+SearchByKeywordInput.model_rebuild()
+SearchByIdInput.model_rebuild()
+DownloadPdfInput.model_rebuild()
+DownloadSourceInput.model_rebuild()
+
 
 if __name__ == "__main__":
     # Quick smoke test when running the file directly.

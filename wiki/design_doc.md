@@ -723,3 +723,129 @@ search_arxiv
 - 前端：Streamlit
 
 这套组合能快速做出可用 MVP，同时给后续工程化、个性化推荐和深度论文理解留下清晰扩展点。
+
+## 13. 当前实现状态（workflows / tools）
+
+本节记录 MVP 阶段已落地的代码模块，作为后续模块（Candidate Ranker、Download Manager、PDF Parser 等）的接入基线。当前仓库已实现 Query Planner 工作流和 arXiv 检索 / 元数据存储工具。
+
+### 13.1 目录结构
+
+```text
+recommend-paper/
+  workflows/
+    __init__.py
+    query_planner.py        # Query Planner Agent (LangGraph)
+  tools/
+    __init__.py
+    arxiv_search.py         # arXiv 检索 / 下载 LangChain tools
+    storage.py              # 论文元数据本地 JSON 存储
+  data/
+    papers/
+      metadata/             # PaperMetadataStore 默认存储位置
+  tests/
+  examples/
+  wiki/
+    design_doc.md
+```
+
+模块定位：
+
+- `workflows/`：基于 LangGraph 的确定性流程编排，每个工作流对应设计文档第 7 节的一段子图。
+- `tools/`：被 workflow 节点调用的纯能力封装（外部 API、存储、解析等），尽量保持无状态、可单独测试。
+
+### 13.2 tools 层
+
+#### 13.2.1 `tools/arxiv_search.py`
+
+基于 `arxiv` Python 客户端封装为 LangChain `@tool`，供 Query Planner 及后续 Download Manager 复用。
+
+暴露的工具：
+
+| 工具名 | 输入 schema | 用途 |
+| --- | --- | --- |
+| `search_arxiv_by_keyword` | `SearchByKeywordInput`（query / max_results / sort_by / sort_order） | 按 arXiv 查询语法检索论文元数据 |
+| `search_arxiv_by_id` | `SearchByIdInput`（id_list） | 按 arXiv ID 批量获取元数据 |
+| `download_arxiv_pdf` | `DownloadPdfInput`（arxiv_id / output_dir / filename） | 下载 PDF 到本地，返回 local_path 等 |
+| `download_arxiv_source` | `DownloadSourceInput`（arxiv_id / output_dir / filename） | 下载 LaTeX 源码 tarball |
+
+关键约束：
+
+- 使用模块级单例 `_client = arxiv.Client()`，复用连接池并保持 arXiv API 频控状态。
+- 所有结果通过 `_result_to_dict` 归一化为 JSON 友好 dict（含 `arxiv_id`、`title`、`summary`、`authors`、`categories`、`primary_category`、`published`、`updated`、`pdf_url`、`comment`、`journal_ref`、`doi`），与设计文档 5.1 paper 表字段一一对齐。
+- 推荐 query 形式：`(cat:<domain>) AND (ti:<topic> OR abs:<topic>)`，由 Query Planner 自动拼接。
+- 工具集合通过 `ARXIV_TOOLS`、`SEARCH_TOOLS` 导出，方便一次性 bind 到 LLM。
+
+#### 13.2.2 `tools/storage.py`
+
+`PaperMetadataStore` 负责把检索得到的元数据落到本地 JSON。当前为 MVP 单机方案，后续会被 SQLite / PostgreSQL 仓储取代，但保持接口兼容。
+
+职责：
+
+- 默认存储路径：`./data/papers/metadata`，构造时自动创建。
+- 以 `arxiv_id` 为主键写入 `<arxiv_id>.json`（`/` 替换为 `_`），写入时附加 `stored_at`、`metadata_file` 字段。
+- 提供 `save_paper` / `save_batch` / `load_paper` / `list_papers` / `exists` / `delete_paper` / `get_stats` 接口，覆盖单条与批量读写、去重检查、统计。
+- `save_batch` 单条失败不影响整体，记录日志后继续，符合设计文档第 4.4 节的“幂等 + 失败可重试”原则。
+
+后续扩展方向：
+
+- 接 SQLite / PostgreSQL 时，新增 `PaperRepository` 接口，`PaperMetadataStore` 作为其文件实现保留为离线备份。
+- 增加按 `published_at` / `categories` 的索引能力，供 Candidate Ranker 使用。
+
+### 13.3 workflows 层
+
+#### 13.3.1 `workflows/query_planner.py`
+
+对应设计文档 4.1 Query Planner，是当前唯一已落地的工作流，使用 LangGraph 编排。
+
+状态定义：`QueryPlannerState`（TypedDict）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `messages` | list | LangChain 消息列表，承载多轮对话 |
+| `user_keywords` | List[str] | 用户关键词 |
+| `user_categories` | List[str] | arXiv 分类过滤 |
+| `days_back` | int | 时间窗口（天） |
+| `max_results` | int | 单次检索最大返回数 |
+| `query_string` | str | 拼接后的 arXiv 查询表达式 |
+| `search_results` | List[dict] | arXiv 返回的原始元数据 |
+| `saved_papers` | List[dict] | 已落盘的元数据 |
+| `storage_path` | str | 元数据存储路径 |
+| `current_step` | str | 当前阶段标识，便于 trace |
+| `error` | Optional[str] | 错误信息 |
+
+图结构：
+
+```text
+collect_params -> execute_search -> save_metadata -> END
+```
+
+节点职责：
+
+- `_collect_parameters`：
+  - 若调用方通过 `run_batch` 直接给定参数，直接拼接 query 并跳过 LLM 对话。
+  - 否则用 `SYSTEM_PROMPT` 引导 LLM 与用户多轮对话，输出 JSON `{keywords, categories, days, max_results}`，由节点解析后构造 query。
+  - query 拼接规则：`(cat:c1 OR cat:c2) AND ((ti:"k1" OR abs:"k1") OR (ti:"k2" OR abs:"k2"))`。
+- `_execute_search`：调用 `search_arxiv_by_keyword.invoke(...)`，固定 `sort_by=submittedDate, sort_order=descending`，捕获异常并写入 `error`。
+- `_save_metadata`：调用 `PaperMetadataStore.save_batch` 落盘，回写 `saved_papers` 与摘要 AIMessage。
+
+对外入口：
+
+- `QueryPlannerAgent(llm, storage_path)`：构造时绑定 LLM 和存储实例并编译图。
+- `run_conversational(initial_message, max_turns)`：对话式入口，适合 CLI / 前端聊天交互。
+- `run_batch(keywords, categories, days, max_results)`：参数式入口，适合定时任务或脚本调用。
+
+与设计文档对齐说明：
+
+- 当前实现覆盖第 7 节工作流中的 `plan_query -> search_arxiv -> persist_metadata` 三步，后续 `rank_abstracts` 起的节点会作为新 workflow 或扩展节点接入。
+- `days_back` 参数已在 state 中预留，但当前未渲染进 query；待 arxiv API 时间过滤策略确定后在 `_collect_parameters` 中拼接 `submittedDate:[... TO ...]`。
+- 失败处理目前停留在节点内 try/except + `error` 字段，后续接入 task log 表后再补幂等键与重试计数。
+
+### 13.4 后续接入约束
+
+新增 workflow / tool 时遵循以下约定，保持与现有结构一致：
+
+- 工具放在 `tools/`，对外暴露 LangChain `@tool` 或纯类 / 纯函数；不直接在工具内访问数据库或全局状态。
+- 工作流放在 `workflows/<name>.py`，State 用 TypedDict，节点为 `self._xxx` 方法，图在 `_build_graph` 中编译。
+- 节点输入输出必须可 JSON 序列化，便于持久化 task 状态、回放与排错。
+- 外部依赖（LLM、embedding、parser、vector store）通过构造函数注入，方便替换实现和写 mock 测试。
+- 新增模块需在 `tools/__init__.py` 或 `workflows/__init__.py` 中导出，保持 import 路径稳定。
