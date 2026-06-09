@@ -64,7 +64,7 @@ def test_storage():
 
 def test_arxiv_tools():
     """Test arXiv search tools."""
-    from tools.arxiv_search import search_arxiv_by_keyword
+    from tools.arxiv_util import search_arxiv_by_keyword
     
     print("Testing arXiv search tool...")
     

@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.language_models import BaseLanguageModel
 from langgraph.graph import END, StateGraph
 
-from recommend_paper.tools.arxiv_search import search_arxiv_by_keyword
+from recommend_paper.tools.arxiv_util import search_arxiv_by_keyword
 from recommend_paper.tools.storage import PaperMetadataStore
 
 logger = logging.getLogger(__name__)
